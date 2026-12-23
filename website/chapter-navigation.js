@@ -8,10 +8,10 @@ const homeTitle = document.title;
 const skipLink = document.querySelector('.skip');
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 const chapters = new Map();
+const pendingChapters = new Map();
 const animations = new Set();
 let activeView;
 let visit = 0;
-let three;
 let clearStreams;
 
 function stopMotion() {
@@ -30,22 +30,40 @@ function animate(element, keyframes, duration, delay = 0, easing = 'cubic-bezier
 }
 
 function pose(x, y, z, pitch, yaw, roll = 0) {
-  const object = new three.Object3D();
-  object.position.set(x, y, z);
-  object.rotation.set(pitch, yaw, roll);
-  object.updateMatrix();
-  return 'perspective(950px) matrix3d(' + object.matrix.elements.join(',') + ')';
+  const a = Math.cos(pitch), b = Math.sin(pitch);
+  const c = Math.cos(yaw), d = Math.sin(yaw);
+  const e = Math.cos(roll), f = Math.sin(roll);
+  const ae = a * e, af = a * f, be = b * e, bf = b * f;
+  return `perspective(950px) matrix3d(${c*e},${af+be*d},${bf-ae*d},0,${-c*f},${ae-bf*d},${be+af*d},0,${d},${-b*c},${a*c},0,${x},${y},${z},1)`;
+}
+function bezierPoint(curve, t) {
+  const u = 1 - t, uu = u * u, tt = t * t;
+  const w0 = uu * u, w1 = 3 * uu * t, w2 = 3 * u * tt, w3 = tt * t;
+  return {
+    x: w0 * curve.v0.x + w1 * curve.v1.x + w2 * curve.v2.x + w3 * curve.v3.x,
+    y: w0 * curve.v0.y + w1 * curve.v1.y + w2 * curve.v2.y + w3 * curve.v3.y
+  };
 }
 const rest = 'perspective(950px) matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)';
 
 function scatter(selected) {
   const bounds = selected.getBoundingClientRect();
   const center = bounds.left + bounds.width / 2;
-  const work = [];
+  const railRects = new Map();
+  const visible = [];
   for (const card of library.querySelectorAll('.is-active .chapter-card')) {
+    const parent = card.parentElement;
+    let rail = railRects.get(parent);
+    if (!rail) {
+      rail = parent.getBoundingClientRect();
+      railRects.set(parent, rail);
+    }
     const r = card.getBoundingClientRect();
-    const rail = card.parentElement.getBoundingClientRect();
     if (r.bottom <= 0 || r.top >= innerHeight || r.right <= rail.left || r.left >= rail.right) continue;
+    visible.push({card, r});
+  }
+  const work = [];
+  for (const {card, r} of visible) {
     if (card === selected) {
       work.push(animate(card, [{transform:rest},{transform:pose(0,-8,48,-.06,0)}], 285));
     } else {
@@ -79,6 +97,22 @@ function drawStreams(view, flights) {
   ctx.scale(dpr, dpr);
   ctx.lineCap = 'round';
   ctx.globalCompositeOperation = 'lighter';
+  const halos = new Map();
+  for (const {color} of flights) {
+    if (halos.has(color)) continue;
+    const sprite = document.createElement('canvas');
+    sprite.width = sprite.height = 22;
+    const sctx = sprite.getContext('2d');
+    if (sctx) {
+      const g = sctx.createRadialGradient(11,11,0,11,11,11);
+      g.addColorStop(0,'#fff3da');
+      g.addColorStop(.24,color);
+      g.addColorStop(1,color + '00');
+      sctx.fillStyle = g;
+      sctx.fillRect(0,0,22,22);
+      halos.set(color, sprite);
+    }
+  }
   let frame;
   clearStreams = () => {
     cancelAnimationFrame(frame);
@@ -107,11 +141,11 @@ function drawStreams(view, flights) {
       if (t <= 0 || t >= 1.27) continue;
       const head = Math.min(1, t);
       const tail = Math.max(0, t - .27);
-      const p = curve.getPoint(head);
+      const p = bezierPoint(curve, head);
       const alpha = Math.min(1, t * 8, (1.27 - t) * 4);
       ctx.beginPath();
       for (let i = 0; i <= 14; i++) {
-        const point = curve.getPoint(tail + (head - tail) * i / 14);
+        const point = bezierPoint(curve, tail + (head - tail) * i / 14);
         if (i === 0) ctx.moveTo(point.x, point.y);
         else ctx.lineTo(point.x, point.y);
       }
@@ -121,13 +155,11 @@ function drawStreams(view, flights) {
         ctx.globalAlpha = alpha * opacity;
         ctx.stroke();
       }
-      const halo = ctx.createRadialGradient(p.x,p.y,0,p.x,p.y,11);
-      halo.addColorStop(0,'#fff3da');
-      halo.addColorStop(.24,color);
-      halo.addColorStop(1,color + '00');
-      ctx.globalAlpha = alpha;
-      ctx.fillStyle = halo;
-      ctx.fillRect(p.x-11,p.y-11,22,22);
+      const sprite = halos.get(color);
+      if (sprite) {
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(sprite, p.x - 11, p.y - 11);
+      }
     }
     if (now - start < flights.at(-1).delay + travelTime * 1.27) frame = requestAnimationFrame(paint);
     else clearStreams?.();
@@ -143,6 +175,8 @@ function assemble(view, sourceBook) {
   const viewBox = view.getBoundingClientRect();
   const dest = book.getBoundingClientRect();
   const settled = getComputedStyle(book).transform;
+  const rows = [...view.querySelectorAll('.verse-list > a')];
+  const rowRects = rows.map(row => row.getBoundingClientRect());
   if (sourceBook) {
     const dx = sourceBook.left + sourceBook.width / 2 - dest.left - dest.width / 2;
     const dy = sourceBook.top + sourceBook.height / 2 - dest.top - dest.height / 2;
@@ -154,21 +188,21 @@ function assemble(view, sourceBook) {
   }
   work.push(animate(cover,[{transform:'rotateY(0deg)'},{transform:'rotateY(-150deg)'}], 510, 150));
 
-  const start = new three.Vector2(dest.left - viewBox.left + dest.width * .12, dest.top - viewBox.top + dest.height * .45);
+  const start = {x: dest.left - viewBox.left + dest.width * .12, y: dest.top - viewBox.top + dest.height * .45};
   const flights = [];
-  view.querySelectorAll('.verse-list > a').forEach((row,index) => {
-    const rect = row.getBoundingClientRect();
-    const end = new three.Vector2(rect.left - viewBox.left + rect.width * .5, rect.top - viewBox.top + rect.height * .5);
+  rows.forEach((row,index) => {
+    const rect = rowRects[index];
+    const end = {x: rect.left - viewBox.left + rect.width * .5, y: rect.top - viewBox.top + rect.height * .5};
     const fan = (index % 2 ? 1 : -1) * Math.min(80,viewBox.width * .13);
-    const crest = new three.Vector2(start.x + fan, start.y - 72);
-    const approach = new three.Vector2(end.x + fan * .8, end.y - Math.min(155,rect.top - dest.top));
-    const curve = new three.CubicBezierCurve(start,crest,approach,end);
+    const crest = {x: start.x + fan, y: start.y - 72};
+    const approach = {x: end.x + fan * .8, y: end.y - Math.min(155,rect.top - dest.top)};
+    const curve = {v0: start, v1: crest, v2: approach, v3: end};
     const delay = 355 + index * 56;
     flights.push({curve,delay,color:index % 3 === 1 ? '#b9dcff' : '#ffd39c'});
     const frames = [];
     for (let i = 0; i <= 10; i++) {
       const t = i / 10;
-      const point = curve.getPoint(t);
+      const point = bezierPoint(curve, t);
       const scale = .065 + .935 * t * t;
       frames.push({
         offset:t,
@@ -184,19 +218,24 @@ function assemble(view, sourceBook) {
 
 async function loadChapter(url) {
   if (chapters.has(url)) return chapters.get(url);
-  const response = await fetch(url);
-  if (!response.ok) throw Error('Chapter unavailable');
-  const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-  const node = page.querySelector('main > .chapter-view');
-  if (!node || node.querySelectorAll('.verse-list > a').length !== 10) throw Error('Incomplete chapter');
-  // The fetched chapter uses paths relative to its own canonical URL.
-  for (const el of node.querySelectorAll('[href], [src]')) {
-    const attribute = el.hasAttribute('href') ? 'href' : 'src';
-    el.setAttribute(attribute, new URL(el.getAttribute(attribute), url).href);
-  }
-  const chapter = {node, title:page.title};
-  chapters.set(url, chapter);
-  return chapter;
+  if (pendingChapters.has(url)) return pendingChapters.get(url);
+  const task = (async () => {
+    const response = await fetch(url);
+    if (!response.ok) throw Error('Chapter unavailable');
+    const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+    const node = page.querySelector('main > .chapter-view');
+    if (!node || node.querySelectorAll('.verse-list > a').length !== 10) throw Error('Incomplete chapter');
+    // The fetched chapter uses paths relative to its own canonical URL.
+    for (const el of node.querySelectorAll('[href], [src]')) {
+      const attribute = el.hasAttribute('href') ? 'href' : 'src';
+      el.setAttribute(attribute, new URL(el.getAttribute(attribute), url).href);
+    }
+    const chapter = {node, title:page.title};
+    chapters.set(url, chapter);
+    return chapter;
+  })();
+  pendingChapters.set(url, task);
+  try { return await task; } finally { pendingChapters.delete(url); }
 }
 
 // The retained library, header, search and footer continue to resolve home-relative links.
@@ -210,13 +249,9 @@ async function showChapter(url, selected) {
   stopMotion();
   main.setAttribute('aria-busy','true');
   try {
-    const [chapter, engine] = await Promise.all([
-      loadChapter(url),
-      reduced.matches ? null : import('./three.module.min.js').catch(() => null)
-    ]);
+    const chapter = await loadChapter(url);
     if (ticket !== visit) return;
-    three = engine;
-    const canAnimate = Boolean(selected && three && !reduced.matches && Element.prototype.animate);
+    const canAnimate = Boolean(selected && !reduced.matches && Element.prototype.animate);
     const source = selected?.querySelector('.volume, .flat-book');
     const sourceBook = source?.getBoundingClientRect();
     if (canAnimate) await scatter(selected);
@@ -280,6 +315,14 @@ function showLibrary(saved) {
 
 // Returning from a full-page couplet may rebuild the library from its saved history entry.
 if (history.state?.shelfCard) showLibrary(history.state);
+
+function prefetchChapter(event) {
+  if (activeView || navigator.connection?.saveData) return;
+  const link = event.target.closest?.('.chapter-card, .book-link');
+  if (link) loadChapter(link.href).catch(() => {});
+}
+document.addEventListener('pointerover', prefetchChapter, {passive:true});
+document.addEventListener('focusin', prefetchChapter);
 
 document.addEventListener('click', event => {
   const link = event.target.closest('a[href]');

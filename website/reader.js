@@ -47,16 +47,18 @@ if (books.length && 'IntersectionObserver' in window) {
 
 const catalog = document.getElementById('library');
 if (catalog) {
-  let card, art, pointerX, pointerY, frame = 0;
+  let card, art, artRect, pointerX, pointerY, frame = 0;
+  function invalidateArtRect() { artRect = null; }
   function releaseShimmer() {
     card?.classList.remove('shimmer-hover');
     cancelAnimationFrame(frame);
     card = null;
+    artRect = null;
     frame = 0;
   }
   function positionShimmer() {
     frame = 0;
-    const rect = art.getBoundingClientRect();
+    const rect = artRect || (artRect = art.getBoundingClientRect());
     if (!rect.width || !rect.height) return;
     const clamp = n => Math.max(-1,Math.min(1,n));
     // Measure against the stationary artwork area while the cover itself floats.
@@ -72,6 +74,7 @@ if (catalog) {
       if (!next) return;
       card = next;
       art = card.querySelector('.art');
+      artRect = null;
       card.classList.add('shimmer-hover');
     }
     if (!card || reduced.matches) return;
@@ -83,31 +86,62 @@ if (catalog) {
   catalog.addEventListener('pointermove',trackShimmer,{passive:true});
   catalog.addEventListener('pointerleave',releaseShimmer);
   catalog.addEventListener('pointercancel',releaseShimmer);
+  window.addEventListener('scroll',invalidateArtRect,{passive:true});
+  window.addEventListener('resize',invalidateArtRect,{passive:true});
   window.addEventListener('blur',releaseShimmer);
 }
 
 const railUpdates=[];
 function updateRails(){for(const fn of railUpdates)fn();}
+const hasScrollEnd = 'onscrollend' in window;
 for(const shelf of document.querySelectorAll('.shelf')){
   const rail=shelf.querySelector('.rail');
   const controls=shelf.querySelector('.rail-controls');
   const [prev,next]=controls.querySelectorAll('button');
-  function sync(){
-    if(!rail.clientWidth)return;
-    const max=rail.scrollWidth-rail.clientWidth;
-    controls.hidden=max<3;
+  let maxScroll = 0, railWidth = 0, scrollTimer = 0;
+  function syncButtons(){
+    if(!railWidth)return;
     prev.disabled=rail.scrollLeft<2;
-    next.disabled=rail.scrollLeft>max-2;
+    next.disabled=rail.scrollLeft>maxScroll-2;
+  }
+  function measure(){
+    railWidth=rail.clientWidth;
+    if(!railWidth)return;
+    maxScroll=rail.scrollWidth-railWidth;
+    controls.hidden=maxScroll<3;
+    syncButtons();
   }
   controls.addEventListener('click',e=>{
     const step=e.target.closest('[data-step]')?.dataset.step;
-    if(step)rail.scrollBy({left:rail.clientWidth*.91*Number(step),behavior:reduced.matches?'instant':'smooth'});
+    if(step){
+      rail.scrollBy({left:railWidth*.91*Number(step),behavior:reduced.matches?'instant':'smooth'});
+      if(reduced.matches)syncButtons();
+    }
   });
-  rail.addEventListener('scroll',sync,{passive:true});
-  new ResizeObserver(sync).observe(rail);
-  railUpdates.push(sync);
+  if(hasScrollEnd){
+    rail.addEventListener('scrollend',syncButtons,{passive:true});
+  }else{
+    rail.addEventListener('scroll',()=>{clearTimeout(scrollTimer);scrollTimer=setTimeout(syncButtons,100);},{passive:true});
+  }
+  new ResizeObserver(measure).observe(rail);
+  railUpdates.push(measure);
 }
 updateRails();
+
+document.addEventListener('click', event => {
+  const btn = event.target.closest('.video-facade');
+  if (!btn) return;
+  const iframe = document.createElement('iframe');
+  const src = new URL(btn.dataset.embed);
+  src.searchParams.set('autoplay', '1');
+  iframe.src = src.href;
+  iframe.title = btn.dataset.title || '';
+  iframe.referrerPolicy = 'strict-origin-when-cross-origin';
+  iframe.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+  iframe.allowFullscreen = true;
+  btn.replaceWith(iframe);
+  iframe.focus();
+});
 
 const open=document.querySelector('.search-open');
 const dialog=document.getElementById('search-dialog');
@@ -122,7 +156,7 @@ function showResults(){
   const q=normalize(input.value);
   if(!q){status.textContent='குறள் எண் அல்லது தமிழ்ச் சொல்லை உள்ளிடுக.';return;}
   const numeric=/^\d+$/.test(q);
-  const matches=rows.filter(([n,chapter,text])=>numeric?n===Number(q):normalize(chapter+' '+text).includes(q));
+  const matches=rows.filter(([n,,,haystack])=>numeric?n===Number(q):haystack.includes(q));
   status.textContent=matches.length===1?'1 முடிவு':matches.length?matches.length>35?`${matches.length} முடிவுகள் · முதல் 35`:`${matches.length} முடிவுகள்`:'முடிவுகள் இல்லை';
   for(const [id,chapter,verse] of matches.slice(0,35)){
     const link=document.createElement('a'), label=document.createElement('small');
@@ -138,8 +172,18 @@ async function searchOpen(){
   if(rows){showResults();return;}
   status.textContent='தேடல் தயாராகிறது…';
   try{
-    loading??=fetch(root+'assets/search.json').then(r=>{if(!r.ok)throw Error('search');return r.json();});
-    rows=await loading;
+    const searchPath = document.body.dataset.search || 'assets/search.json';
+    loading??=fetch(root+searchPath).then(r=>{if(!r.ok)throw Error('search');return r.json();});
+    const data=await loading;
+    if(Array.isArray(data)){
+      rows=data.map(([id,chapter,verse])=>[id,chapter,verse,normalize(chapter+' '+verse)]);
+    }else{
+      const normChapters=data.c.map(normalize);
+      rows=data.v.map((verse,i)=>{
+        const ci=Math.floor(i/10);
+        return [i+1,data.c[ci],verse,normChapters[ci]+' '+normalize(verse)];
+      });
+    }
     showResults();
   }catch{
     loading=null;status.textContent='தேடலை ஏற்ற முடியவில்லை. மூடிவிட்டு மீண்டும் திறக்கவும்.';

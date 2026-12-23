@@ -7,30 +7,41 @@ const reduced=matchMedia('(prefers-reduced-motion: reduce)');
 coverImage.addEventListener('error',()=>{coverImage.hidden=true;},{once:true});
 if(coverImage.complete && !coverImage.naturalWidth)coverImage.hidden=true;
 
-// Reuse a tapered brush for each colour while the individual shafts move in waves.
-function rayBrush(colour) {
+let linkRect = null;
+function getLinkRect() {
+  return linkRect || (linkRect = link.getBoundingClientRect());
+}
+function clearLinkRect() { linkRect = null; }
+addEventListener('scroll', clearLinkRect, {passive:true});
+addEventListener('resize', clearLinkRect, {passive:true});
+
+// Reuse a pre-softened tapered brush per layer and colour so canvases need no live CSS blur.
+function rayBrush(colour, blurPx) {
+  const pad = Math.ceil(blurPx * 3) + 2;
+  const w = 160, h = 32;
   const brush = document.createElement('canvas');
-  brush.width = 160;
-  brush.height = 32;
+  brush.width = w + pad * 2;
+  brush.height = h + pad * 2;
   const ctx = brush.getContext('2d');
   if (!ctx) return null;
-  const light = ctx.createLinearGradient(0,0,brush.width,0);
+  const light = ctx.createLinearGradient(pad,0,pad + w,0);
   light.addColorStop(0,'#fff5ff00');
   light.addColorStop(.26,'#fff5fff0');
   light.addColorStop(.58,colour + 'ae');
   light.addColorStop(1,colour + '00');
   ctx.fillStyle = light;
+  if ('filter' in ctx && blurPx > 0) ctx.filter = `blur(${blurPx}px)`;
   ctx.beginPath();
-  ctx.moveTo(0,0);
-  ctx.quadraticCurveTo(55,5,160,16);
-  ctx.quadraticCurveTo(50,26,0,32);
+  ctx.moveTo(pad,pad);
+  ctx.quadraticCurveTo(pad + 55,pad + 5,pad + w,pad + 16);
+  ctx.quadraticCurveTo(pad + 50,pad + 26,pad,pad + h);
   ctx.fill();
-  return brush;
+  return {canvas: brush, pad, w, h};
 }
 
 function setupShimmer() {
   const aura = document.querySelector('.book-aura');
-  const colours = ['#75e2ff','#bea7ff','#ffb5e0'].map(rayBrush);
+  const palettes = [2, .55].map(blur => ['#75e2ff','#bea7ff','#ffb5e0'].map(c => rayBrush(c, blur)));
   let seed = 4019;
   function random() {
     seed = (Math.imul(seed,1664525) + 1013904223) >>> 0;
@@ -40,6 +51,7 @@ function setupShimmer() {
     canvas.width = 640;
     canvas.height = 560;
     const ctx = canvas.getContext('2d');
+    const colours = palettes[layer];
     const count = layer === 0 ? 31 : 87;
     const rays = Array.from({length:count}, (_,i) => {
       const angle = 2 * Math.PI * (i + random() * .88) / count;
@@ -54,7 +66,7 @@ function setupShimmer() {
     });
     return {ctx,rays,strength:layer === 0 ? .48 : 1};
   });
-  if (colours.includes(null) || layers.some(layer => !layer.ctx)) return;
+  if (palettes.some(p => p.includes(null)) || layers.some(layer => !layer.ctx)) return;
   let targetX = 0, targetY = 0, pointerX = 0, pointerY = 0;
   let visible = true, frame = 0, lastPaint = null, time = 0;
 
@@ -72,9 +84,11 @@ function setupShimmer() {
         const angle = ray.angle + ripple * .047 + lean * .085;
         const x = Math.cos(angle), y = Math.sin(angle);
         const length = ray.length * (1.04 + .27 * ripple + .12 * facing);
+        const {canvas: brushCanvas, pad, w, h} = ray.brush;
+        const sx = length / w, sy = ray.width / h;
         ctx.setTransform(x,y,-y,x,320 + pointerX * 4,280 + pointerY * 4);
         ctx.globalAlpha = Math.min(1,strength * (.72 + .28 * ripple + .22 * Math.max(0,facing)));
-        ctx.drawImage(ray.brush,ray.root,-ray.width / 2,length,ray.width);
+        ctx.drawImage(brushCanvas, ray.root - pad * sx, -ray.width / 2 - pad * sy, length + pad * 2 * sx, ray.width + pad * 2 * sy);
       }
     }
   }
@@ -104,13 +118,14 @@ function setupShimmer() {
   }
   function track(event) {
     if (event.pointerType === 'touch' || reduced.matches) return;
-    const rect = link.getBoundingClientRect();
+    const rect = getLinkRect();
     const limit = value => Math.max(-1,Math.min(1,value));
     targetX = limit((event.clientX - rect.left - rect.width / 2) / (rect.height * .36));
     targetY = limit((event.clientY - rect.top - rect.height / 2) / (rect.height * .45));
   }
   function release() { targetX = targetY = 0; }
-  link.addEventListener('pointermove',track);
+  link.addEventListener('pointerenter', clearLinkRect, {passive:true});
+  link.addEventListener('pointermove',track,{passive:true});
   link.addEventListener('pointerleave',release);
   link.addEventListener('pointercancel',release);
   reduced.addEventListener('change',sync);
@@ -127,30 +142,32 @@ function setupShimmer() {
 }
 setupShimmer();
 
-let dispose;
+let dispose, booting = false;
 async function setup(){
-  if(reduced.matches||dispose)return;
-  await coverImage.decode();
-  if(reduced.matches)return;
-  const T=await import('./three.module.min.js');
-  if(reduced.matches||dispose)return;
-  const renderer=new T.WebGLRenderer({antialias:true,alpha:true,powerPreference:'low-power'});
-  renderer.setPixelRatio(Math.min(devicePixelRatio,2));
-  renderer.setClearColor(0,0);
-  renderer.domElement.setAttribute('aria-hidden','true');
-  const scene=new T.Scene(), book=new T.Group();
-  const camera=new T.PerspectiveCamera(30,1,.1,40);
-  camera.position.set(0,0,7.5);
-  // Upload at the artwork's native size, independent of the CSS-scaled fallback.
-  const coverCanvas=document.createElement('canvas');
-  coverCanvas.width=coverImage.naturalWidth;
-  coverCanvas.height=coverImage.naturalHeight;
-  coverCanvas.getContext('2d').drawImage(coverImage,0,0);
-  const cover=new T.CanvasTexture(coverCanvas);
-  let coverUploaded=false;
-  cover.onUpdate=()=>{coverUploaded=true;};
-  cover.colorSpace=T.SRGBColorSpace;
-  cover.anisotropy=renderer.capabilities.getMaxAnisotropy();
+  if(reduced.matches||dispose||booting)return;
+  booting = true;
+  try {
+    await coverImage.decode();
+    if(reduced.matches||!coverImage.naturalWidth)return;
+    const T=await import('./three.module.min.js');
+    if(reduced.matches||dispose)return;
+    const renderer=new T.WebGLRenderer({antialias:true,alpha:true,powerPreference:'low-power'});
+    renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+    renderer.setClearColor(0,0);
+    renderer.domElement.setAttribute('aria-hidden','true');
+    const scene=new T.Scene(), book=new T.Group();
+    const camera=new T.PerspectiveCamera(30,1,.1,40);
+    camera.position.set(0,0,7.5);
+    // Upload at the artwork's native size so WebGL2 texStorage2D matches naturalWidth/Height.
+    const coverCanvas=document.createElement('canvas');
+    coverCanvas.width=coverImage.naturalWidth;
+    coverCanvas.height=coverImage.naturalHeight;
+    coverCanvas.getContext('2d').drawImage(coverImage,0,0);
+    const cover=new T.CanvasTexture(coverCanvas);
+    let coverUploaded=false;
+    cover.onUpdate=()=>{coverUploaded=true;};
+    cover.colorSpace=T.SRGBColorSpace;
+    cover.anisotropy=renderer.capabilities.getMaxAnisotropy();
   const pages=document.createElement('canvas');pages.width=128;pages.height=4;
   const pc=pages.getContext('2d');pc.fillStyle='#e5c07e';pc.fillRect(0,0,128,4);
   for(let x=0;x<128;x+=3){pc.fillStyle=x%2?'#b7894a':'#ffe7ad';pc.fillRect(x,0,1,4);}
@@ -195,8 +212,8 @@ async function setup(){
     if(Math.abs(ty-book.rotation.y)+Math.abs(tx-book.rotation.x)>.001)frame=requestAnimationFrame(draw);
   }
   function start(){if(!frame)frame=requestAnimationFrame(draw);}
-  function resize(){const {width,height}=link.getBoundingClientRect();if(!width||!height)return;renderer.setSize(width,height,false);camera.aspect=width/height;camera.updateProjectionMatrix();start();}
-  function track(e){if(e.pointerType==='touch')return;const b=link.getBoundingClientRect();ty=-.32+((e.clientX-b.left)/b.width-.5)*.88;tx=.12+((e.clientY-b.top)/b.height-.5)*.38;start();}
+  function resize(){clearLinkRect();const {width,height}=getLinkRect();if(!width||!height)return;renderer.setSize(width,height,false);camera.aspect=width/height;camera.updateProjectionMatrix();start();}
+  function track(e){if(e.pointerType==='touch')return;const b=getLinkRect();ty=-.32+((e.clientX-b.left)/b.width-.5)*.88;tx=.12+((e.clientY-b.top)/b.height-.5)*.38;start();}
   function reset(){tx=.12;ty=-.32;start();}
   let touch=null, dragged=false;
   function touchStart(e){
@@ -232,7 +249,27 @@ async function setup(){
     renderer.domElement.remove();renderer.dispose();dispose=null;
   };
   renderer.domElement.addEventListener('webglcontextlost',()=>dispose?.(),{once:true});
+  } finally {
+    booting = false;
+  }
 }
-function preference(){if(reduced.matches)dispose?.();else setup().catch(()=>{});}
+function boot(){setup().catch(()=>{});}
+let idleTimer = 0;
+function scheduleBoot() {
+  if (reduced.matches || dispose || booting || idleTimer) return;
+  const run = () => {
+    idleTimer = 0;
+    if ('requestIdleCallback' in window) requestIdleCallback(boot, {timeout: 1200});
+    else setTimeout(boot, 250);
+  };
+  if (document.readyState === 'complete') run();
+  else {
+    idleTimer = 1;
+    addEventListener('load', run, {once:true});
+  }
+}
+link.addEventListener('pointerenter', boot, {once:true, passive:true});
+link.addEventListener('pointerdown', boot, {once:true, passive:true});
+function preference(){if(reduced.matches)dispose?.();else scheduleBoot();}
 preference();reduced.addEventListener('change',preference);
 
