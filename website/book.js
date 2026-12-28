@@ -142,15 +142,31 @@ function setupShimmer() {
 }
 setupShimmer();
 
-let dispose, booting = false;
+let dispose, booting = false, listening = false;
+const bootEvents = ['pointerenter', 'pointerdown', 'focus'];
+function unlistenBoot() {
+  if (!listening) return;
+  listening = false;
+  for (const type of bootEvents) link.removeEventListener(type, boot);
+}
+function listenBoot() {
+  if (listening || reduced.matches || dispose || booting) return;
+  listening = true;
+  for (const type of bootEvents) link.addEventListener(type, boot, {passive: true});
+}
 async function setup(){
   if(reduced.matches||dispose||booting)return;
+  unlistenBoot();
   booting = true;
+  let abortedByReducedMotion = false;
   try {
     await coverImage.decode();
-    if(reduced.matches||!coverImage.naturalWidth)return;
-    const T=await import('./three.module.min.js');
-    if(reduced.matches||dispose)return;
+    if(reduced.matches){abortedByReducedMotion=true;return;}
+    if(!coverImage.naturalWidth)return;
+    const threeURL=link.dataset.three ? new URL(link.dataset.three,document.baseURI).href : './three.module.min.js';
+    const T=await import(threeURL);
+    if(reduced.matches){abortedByReducedMotion=true;return;}
+    if(dispose)return;
     const renderer=new T.WebGLRenderer({antialias:true,alpha:true,powerPreference:'low-power'});
     renderer.setPixelRatio(Math.min(devicePixelRatio,2));
     renderer.setClearColor(0,0);
@@ -251,25 +267,13 @@ async function setup(){
   renderer.domElement.addEventListener('webglcontextlost',()=>dispose?.(),{once:true});
   } finally {
     booting = false;
+    if (abortedByReducedMotion && !dispose && !reduced.matches) listenBoot();
   }
 }
 function boot(){setup().catch(()=>{});}
-let idleTimer = 0;
-function scheduleBoot() {
-  if (reduced.matches || dispose || booting || idleTimer) return;
-  const run = () => {
-    idleTimer = 0;
-    if ('requestIdleCallback' in window) requestIdleCallback(boot, {timeout: 1200});
-    else setTimeout(boot, 250);
-  };
-  if (document.readyState === 'complete') run();
-  else {
-    idleTimer = 1;
-    addEventListener('load', run, {once:true});
-  }
+function preference(){
+  if(reduced.matches){unlistenBoot();dispose?.();}
+  else listenBoot();
 }
-link.addEventListener('pointerenter', boot, {once:true, passive:true});
-link.addEventListener('pointerdown', boot, {once:true, passive:true});
-function preference(){if(reduced.matches)dispose?.();else scheduleBoot();}
 preference();reduced.addEventListener('change',preference);
 
